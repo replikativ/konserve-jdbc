@@ -4,6 +4,19 @@ All notable, user-visible changes to konserve-jdbc are documented here.
 
 ## Unreleased
 
+### Added
+- **Bounded GC sweeps: key pages and batch deletion.** The backing implements
+  konserve's `PKeyPageBackingStore` and `PBatchDeleteBackingStore`, so
+  `konserve.gc/sweep!` reads key metadata one page at a time (`:page-size`,
+  default 1000) instead of listing the whole table, and deletes through
+  `k/batch-dissoc`. A page is keyset pagination over the primary key
+  (`WHERE id > ? ORDER BY id LIMIT n`, `TOP (n)` on SQL Server), the same query
+  `k/keys` runs. A batch is one non-transactional `DELETE ... WHERE id IN (...)`
+  per chunk (10000 keys on PostgreSQL/YugabyteDB, 1800 on SQL Server, 900
+  elsewhere); missing rows count as deleted, and a chunk whose statement fails
+  reports its keys as failed while the other chunks still run. A page is not a
+  snapshot. Requires konserve `0.9.407`.
+
 ### Fixed
 - **Works with konserve 0.9.385+.** konserve now probes the backing's
   `-store-exists?` on every connect and creates the store only when it is

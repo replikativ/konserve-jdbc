@@ -13,6 +13,9 @@
                                         test-enumeration-does-not-break-fenced-writes
                                         test-multi-read-cannot-poison-a-fenced-write
                                         test-only-a-fenced-write-deposits
+                                        test-key-pages
+                                        test-batch-delete
+                                        test-gc-sweep-pages
                                         default-num-keys]])
   (:import [java.util UUID]))
 
@@ -123,4 +126,31 @@
     (testing "Only a conditional write's own read deposits metadata on MSSQL"
       (test-only-a-fenced-write-deposits #(store/connect-store spec {:sync? true})
                                          #(release % {:sync? true})))
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-key-pages-test
+  (let [spec (assoc db-spec :table "key_pages_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "Paged physical-key scan on MSSQL"
+      (test-key-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-batch-delete-test
+  (let [spec (assoc db-spec :table "batch_delete_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "Non-atomic batch deletion on MSSQL"
+      (test-batch-delete store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-gc-sweep-pages-test
+  (let [spec (assoc db-spec :table "gc_sweep_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "konserve.gc/sweep! pages and batch-deletes on MSSQL"
+      (test-gc-sweep-pages store))
+    (release store {:sync? true})
     (store/delete-store spec {:sync? true})))
