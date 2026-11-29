@@ -24,8 +24,6 @@ All notable, user-visible changes to konserve-jdbc are documented here.
   strings as `nvarchar`, so `id > ?` compared under different rules than
   `ORDER BY id` sorted, and a listing could skip a key at a batch boundary
   (and lost the index seek). The cursor is now cast to the column's type.
-
-### Fixed
 - **Works with konserve 0.9.385+.** konserve now probes the backing's
   `-store-exists?` on every connect and creates the store only when it is
   missing; the JDBC backing did not implement it, so every `connect-store` /
