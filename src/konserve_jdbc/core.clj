@@ -560,10 +560,17 @@
           "END;")]
     [(str "DROP TABLE IF EXISTS " table)]))
 
+;; SQL Server's driver binds a string parameter as nvarchar, and comparing the
+;; varchar `id` with it converts the column: `id > ?` then compares under the
+;; nvarchar rules while `ORDER BY id` sorts under the varchar ones, which disagree
+;; on characters such as `-` (and the conversion costs the index seek). Cast the
+;; cursor back so both use the column's own collation.
+(def ^:private mssql-cursor "CAST(? AS varchar(100))")
+
 (defn offset-query [db-type table offset]
   (case db-type
     ("mssql" "sqlserver")
-    [(str "SELECT TOP (?) id FROM " table " WHERE id > ? ORDER BY id;") 25000 offset]
+    [(str "SELECT TOP (?) id FROM " table " WHERE id > " mssql-cursor " ORDER BY id;") 25000 offset]
     [(str "SELECT id FROM " table " WHERE id > ? ORDER BY id LIMIT ?;") offset 25000]))
 
 (defn key-page-query
@@ -572,7 +579,7 @@
   [db-type table cursor limit]
   (case db-type
     ("mssql" "sqlserver")
-    [(str "SELECT TOP (?) id FROM " table " WHERE id > ? ORDER BY id;") limit cursor]
+    [(str "SELECT TOP (?) id FROM " table " WHERE id > " mssql-cursor " ORDER BY id;") limit cursor]
     [(str "SELECT id FROM " table " WHERE id > ? ORDER BY id LIMIT ?;") cursor limit]))
 
 (defn delete-batch-size
@@ -946,14 +953,37 @@
   ;; `DELETE ... WHERE id IN (...)` per chunk of `delete-batch-size` keys, each
   ;; statement atomic on its own. A chunk whose statement fails reports its keys
   ;; in `:failed` and the remaining chunks still run.
+  ;;
+  ;; A statement that succeeds can still leave a row behind: a row-level security
+  ;; policy or a trigger may skip it without an error. So when the statement
+  ;; deleted fewer rows than it was given, the chunk's survivors are looked up and
+  ;; reported as failed — a key is only reported deleted once its row is gone.
+  ;; The table is unqualified, as in `-delete-blob` and every read.
   PBatchDeleteBackingStore
   (-batch-delete-blobs [_ store-keys env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
                  (reduce (fn [acc chunk]
                            (try
-                             (jdbc/execute! connection (bulk-delete-statement (:dbtype db-spec) table chunk))
-                             (update acc :deleted into chunk)
+                             (let [placeholders (str/join "," (repeat (count chunk) "?"))
+                                   deleted (::jdbc/update-count
+                                            (jdbc/execute-one! connection
+                                                               (into [(str "DELETE FROM " table " WHERE id IN (" placeholders ")")]
+                                                                     chunk)))
+                                   survivors (if (and (number? deleted) (>= deleted (count chunk)))
+                                               #{}
+                                               (into #{}
+                                                     (map :id)
+                                                     (jdbc/plan connection
+                                                                (into [(str "SELECT id FROM " table " WHERE id IN (" placeholders ")")]
+                                                                      chunk))))]
+                               (-> acc
+                                   (update :deleted into (remove survivors) chunk)
+                                   (update :failed into
+                                           (map (fn [k] [k (ex-info "The row was still present after its DELETE."
+                                                                    {:type :konserve.jdbc/row-not-deleted
+                                                                     :store-key k})]))
+                                           (filter survivors chunk))))
                              (catch Exception e
                                (update acc :failed into (map (fn [k] [k e])) chunk))))
                          {:deleted #{} :failed {}}

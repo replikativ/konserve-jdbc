@@ -1,5 +1,6 @@
 (ns konserve-jdbc.core-sql-lite-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [next.jdbc :as jdbc]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test]]
             [konserve-jdbc.core :refer [release]]
@@ -17,6 +18,7 @@
                                         test-key-pages
                                         test-batch-delete
                                         test-gc-sweep-pages
+                                        test-batch-delete-reports-survivors
                                         default-num-keys]])
   (:import [java.util UUID]))
 
@@ -152,5 +154,20 @@
         store (store/connect-store spec {:sync? true})]
     (testing "konserve.gc/sweep! pages and batch-deletes on SQLite"
       (test-gc-sweep-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-batch-delete-survivor-test
+  (let [spec (assoc db-spec :table "batch_survivor_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "A row a trigger keeps is reported failed, not deleted (SQLite)"
+      (test-batch-delete-reports-survivors
+       store
+       (fn [connection table store-key]
+         ;; RAISE(IGNORE) skips the row and lets the statement succeed
+         (jdbc/execute! connection [(str "CREATE TRIGGER keep_row BEFORE DELETE ON " table
+                                         " WHEN OLD.id = '" store-key "'"
+                                         " BEGIN SELECT RAISE(IGNORE); END")]))))
     (release store {:sync? true})
     (store/delete-store spec {:sync? true})))

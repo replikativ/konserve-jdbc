@@ -1,5 +1,6 @@
 (ns konserve-jdbc.core-postgres-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [next.jdbc :as jdbc]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test]]
             [konserve.impl.storage-layout :as sl]
@@ -18,6 +19,7 @@
                                         test-key-pages
                                         test-batch-delete
                                         test-gc-sweep-pages
+                                        test-batch-delete-reports-survivors
                                         default-num-keys]])
   (:import [java.util UUID]))
 
@@ -185,5 +187,23 @@
         store (store/connect-store spec {:sync? true})]
     (testing "konserve.gc/sweep! pages and batch-deletes on PostgreSQL"
       (test-gc-sweep-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-batch-delete-survivor-test
+  (let [spec (assoc db-spec :table "batch_survivor_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "A row a trigger keeps is reported failed, not deleted (PostgreSQL)"
+      (test-batch-delete-reports-survivors
+       store
+       (fn [connection table store-key]
+         ;; a BEFORE trigger returning NULL skips the row; the DELETE succeeds
+         (jdbc/execute! connection [(str "CREATE OR REPLACE FUNCTION konserve_keep_row() RETURNS trigger AS $$ "
+                                         "BEGIN IF OLD.id = '" store-key "' THEN RETURN NULL; END IF; RETURN OLD; END; "
+                                         "$$ LANGUAGE plpgsql")])
+         (jdbc/execute! connection [(str "CREATE TRIGGER keep_row BEFORE DELETE ON " table
+                                         " FOR EACH ROW EXECUTE FUNCTION konserve_keep_row()")]))))
+    (jdbc/execute! (:connection (:backing store)) ["DROP FUNCTION IF EXISTS konserve_keep_row() CASCADE"])
     (release store {:sync? true})
     (store/delete-store spec {:sync? true})))

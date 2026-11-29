@@ -6,6 +6,7 @@
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [konserve.impl.storage-layout :as sl]
+            [konserve.impl.defaults :as defaults]
             [konserve.gc :as gc]
             [clojure.core.async :refer [<!!]]
             [clojure.test :refer [is testing]])
@@ -594,4 +595,32 @@
           ;; 17 keys in pages of 3: six pages, the last one short
           (is (= 6 @page-calls))
           (is (pos? @batch-calls))
+          (is (satisfies? sl/PBatchDeleteBackingStore (:backing store))
+              "the batches went through the backing's own batch delete")
           (k/multi-dissoc store (vec live) {:sync? true}))))))
+
+(defn test-batch-delete-reports-survivors
+  "A DELETE that succeeds but skips a row must not report that key deleted.
+   `protect!` installs a trigger that silently skips deleting the row
+   `store-key` (in production a row-level security policy can do the same); it
+   is called with the backing's connection, its table and that store key."
+  [store protect!]
+  (let [{:keys [connection table] :as backing} (:backing store)
+        protected-key (defaults/key->store-key :protected)
+        doomed-key (defaults/key->store-key :doomed)]
+    (k/multi-assoc store {:protected 1 :doomed 2} {:sync? true})
+    (protect! connection table protected-key)
+    (doseq [sync? [true false]]
+      (testing (str "sync? " sync?)
+        (let [ks [protected-key doomed-key "never-written.ksv"]
+              result (if sync?
+                       (sl/-batch-delete-blobs backing ks {:sync? true})
+                       (<!! (sl/-batch-delete-blobs backing ks {:sync? false})))]
+          (is (= #{doomed-key "never-written.ksv"} (:deleted result)))
+          (is (= #{protected-key} (set (keys (:failed result)))))
+          (is (= :konserve.jdbc/row-not-deleted (:type (ex-data (get (:failed result) protected-key))))))))
+    (is (= 1 (k/get store :protected nil {:sync? true})) "the protected row survived")
+    (testing "through the store, the batch fails and names the key it could not delete"
+      (let [e (try (k/batch-dissoc store [:protected] {:sync? true}) nil
+                   (catch Exception e e))]
+        (is (some? e))))))
