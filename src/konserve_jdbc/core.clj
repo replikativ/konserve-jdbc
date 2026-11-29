@@ -958,6 +958,9 @@
   ;; policy or a trigger may skip it without an error. So when the statement
   ;; deleted fewer rows than it was given, the chunk's survivors are looked up and
   ;; reported as failed — a key is only reported deleted once its row is gone.
+  ;; A full count means the statement removed every row it was given; a row
+  ;; written again afterwards (by a writer, or by a trigger re-inserting it) is a
+  ;; write after the delete, which batch deletion does not fence against.
   ;; The table is unqualified, as in `-delete-blob` and every read.
   PBatchDeleteBackingStore
   (-batch-delete-blobs [_ store-keys env]
