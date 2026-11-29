@@ -17,6 +17,9 @@
                                         test-enumeration-does-not-break-fenced-writes
                                         test-multi-read-cannot-poison-a-fenced-write
                                         test-only-a-fenced-write-deposits
+                                        test-key-pages
+                                        test-batch-delete
+                                        test-gc-sweep-pages
                                         default-num-keys]])
   (:import [java.util UUID]
            [com.mchange.v2.c3p0 C3P0Registry]))
@@ -391,3 +394,30 @@
         (is (= :closed (jc/release survivor {:sync? true}))))
       (doseq [t (range 10)]
         (jc/delete-store (assoc spec :table (str "scale_" t)) :opts {:sync? true})))))
+
+(deftest jdbc-key-pages-test
+  (let [spec (assoc db-spec :table "key_pages_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "Paged physical-key scan on H2"
+      (test-key-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-batch-delete-test
+  (let [spec (assoc db-spec :table "batch_delete_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "Non-atomic batch deletion on H2"
+      (test-batch-delete store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-gc-sweep-pages-test
+  (let [spec (assoc db-spec :table "gc_sweep_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "konserve.gc/sweep! pages and batch-deletes on H2"
+      (test-gc-sweep-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))

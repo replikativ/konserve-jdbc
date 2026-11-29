@@ -4,6 +4,7 @@
             [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PMultiWriteBackingStore PMultiReadBackingStore
+                                                  PBatchDeleteBackingStore PKeyPageBackingStore
                                                   PReadMissSafe store-key-not-found-ex
                                                   -delete-store]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
@@ -559,11 +560,37 @@
           "END;")]
     [(str "DROP TABLE IF EXISTS " table)]))
 
+;; SQL Server's driver binds a string parameter as nvarchar, and comparing the
+;; varchar `id` with it converts the column: `id > ?` then compares under the
+;; nvarchar rules while `ORDER BY id` sorts under the varchar ones, which disagree
+;; on characters such as `-` (and the conversion costs the index seek). Cast the
+;; cursor back so both use the column's own collation.
+(def ^:private mssql-cursor "CAST(? AS varchar(100))")
+
 (defn offset-query [db-type table offset]
   (case db-type
     ("mssql" "sqlserver")
-    [(str "SELECT TOP (?) id FROM " table " WHERE id > ? ORDER BY id;") 25000 offset]
+    [(str "SELECT TOP (?) id FROM " table " WHERE id > " mssql-cursor " ORDER BY id;") 25000 offset]
     [(str "SELECT id FROM " table " WHERE id > ? ORDER BY id LIMIT ?;") offset 25000]))
+
+(defn key-page-query
+  "One page of ids after `cursor`, in the same order and over the same rows as
+   `offset-query`, so a paged scan sees exactly the keys `-keys` lists."
+  [db-type table cursor limit]
+  (case db-type
+    ("mssql" "sqlserver")
+    [(str "SELECT TOP (?) id FROM " table " WHERE id > " mssql-cursor " ORDER BY id;") limit cursor]
+    [(str "SELECT id FROM " table " WHERE id > ? ORDER BY id LIMIT ?;") cursor limit]))
+
+(defn delete-batch-size
+  "Keys per `DELETE ... WHERE id IN (...)`, below each database's parameter limit:
+   SQL Server takes 2100 parameters, SQLite 999 by default, and MySQL's
+   `max_allowed_packet` is unknown to us, so it gets the conservative default."
+  [db-type]
+  (case db-type
+    ("postgresql" "yugabytedb") 10000
+    ("mssql" "sqlserver") 1800
+    900))
 
 (defn table-exists-query [db-type table]
   (case db-type
@@ -902,6 +929,69 @@
                                 (concat rows (fetch-batch (last rows)))))))]
                    (fetch-batch "")))))
 
+  ;; konserve.gc/sweep! reads one page at a time when the backing can page, so a
+  ;; sweep holds at most `:limit` ids instead of the whole table. Keyset
+  ;; pagination over the primary key, the same query `-keys` runs: the cursor is
+  ;; the last id of a full page, a short page ends the scan. Not a snapshot —
+  ;; rows written behind the cursor during a scan are not seen, which konserve's
+  ;; contract allows.
+  PKeyPageBackingStore
+  (-key-page-blobs [_ cursor env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [limit (:limit env 1000)
+                       ids (into []
+                                 (map :id)
+                                 (jdbc/plan connection (key-page-query (:dbtype db-spec) table (or cursor "") limit)))]
+                   {:keys ids
+                    :cursor (when (= limit (count ids)) (peek ids))}))))
+
+  ;; Non-atomic batch deletion for konserve.gc/sweep!. Without it konserve would
+  ;; serve a batch from `-multi-delete-blobs` in chunks of 100 keys, each its own
+  ;; transaction of a SELECT and a DELETE. A batch needs neither the transaction
+  ;; nor the existence check — a missing row counts as deleted — so it is one
+  ;; `DELETE ... WHERE id IN (...)` per chunk of `delete-batch-size` keys, each
+  ;; statement atomic on its own. A chunk whose statement fails reports its keys
+  ;; in `:failed` and the remaining chunks still run.
+  ;;
+  ;; A statement that succeeds can still leave a row behind: a row-level security
+  ;; policy or a trigger may skip it without an error. So when the statement
+  ;; deleted fewer rows than it was given, the chunk's survivors are looked up and
+  ;; reported as failed — a key is only reported deleted once its row is gone.
+  ;; A full count means the statement removed every row it was given; a row
+  ;; written again afterwards (by a writer, or by a trigger re-inserting it) is a
+  ;; write after the delete, which batch deletion does not fence against.
+  ;; The table is unqualified, as in `-delete-blob` and every read.
+  PBatchDeleteBackingStore
+  (-batch-delete-blobs [_ store-keys env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (reduce (fn [acc chunk]
+                           (try
+                             (let [placeholders (str/join "," (repeat (count chunk) "?"))
+                                   deleted (::jdbc/update-count
+                                            (jdbc/execute-one! connection
+                                                               (into [(str "DELETE FROM " table " WHERE id IN (" placeholders ")")]
+                                                                     chunk)))
+                                   survivors (if (and (number? deleted) (>= deleted (count chunk)))
+                                               #{}
+                                               (into #{}
+                                                     (map :id)
+                                                     (jdbc/plan connection
+                                                                (into [(str "SELECT id FROM " table " WHERE id IN (" placeholders ")")]
+                                                                      chunk))))]
+                               (-> acc
+                                   (update :deleted into (remove survivors) chunk)
+                                   (update :failed into
+                                           (map (fn [k] [k (ex-info "The row was still present after its DELETE."
+                                                                    {:type :konserve.jdbc/row-not-deleted
+                                                                     :store-key k})]))
+                                           (filter survivors chunk))))
+                             (catch Exception e
+                               (update acc :failed into (map (fn [k] [k e])) chunk))))
+                         {:deleted #{} :failed {}}
+                         (partition-all (delete-batch-size (:dbtype db-spec)) (distinct store-keys))))))
+
   ;; Implementation for atomic multi-key writes
   PMultiWriteBackingStore
   (-multi-write-blobs [this store-key-values env]
@@ -967,10 +1057,7 @@
                            ;; MySQL: max_allowed_packet limits total query size, user may not know or be able to change so use conservative appraoch
                            ;; SQLite: default 999 parameters (SQLITE_MAX_VARIABLE_NUMBER)
                            ;; H2: no specific limit documented
-                           batch-size (case (:dbtype db-spec)
-                                        ("postgresql" "yugabytedb") 10000
-                                        ("mssql" "sqlserver") 1800
-                                        900)
+                           batch-size (delete-batch-size (:dbtype db-spec))
 
                            ;; Process keys in batches to handle large deletion sets
                            process-batch (fn [batch-keys]

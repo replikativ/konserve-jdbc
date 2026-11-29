@@ -6,8 +6,10 @@
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [konserve.impl.storage-layout :as sl]
+            [konserve.impl.defaults :as defaults]
+            [konserve.gc :as gc]
             [clojure.core.async :refer [<!!]]
-            [clojure.test :refer [is]])
+            [clojure.test :refer [is testing]])
   (:import  [java.io File]))
 
 (defn delete-recursively [filename]
@@ -477,3 +479,148 @@
         (is (seq (deposits {:sync? true :expected-revision :x :operation :write-edn}))
             "and the read belonging to a conditional WRITE must deposit, or the fence has nothing to compare"))
       (finally (try (release! store) (catch Exception _ nil))))))
+
+;; Paged GC listing and batch deletion (konserve 0.9.407, replikativ/konserve#196)
+
+(defn- page-all
+  "Every page of the backing's key scan, by following the cursor to its end."
+  [backing limit sync?]
+  (loop [cursor nil pages [] guard 0]
+    (is (< guard 1000) "the cursor scan terminates")
+    (let [env {:sync? sync? :limit limit}
+          page (if sync?
+                 (sl/-key-page-blobs backing cursor env)
+                 (<!! (sl/-key-page-blobs backing cursor env)))
+          pages (conj pages page)]
+      (if (and (:cursor page) (< guard 1000))
+        (recur (:cursor page) pages (inc guard))
+        pages))))
+
+(defn test-key-pages
+  "The backing's key pages: bounded by `:limit`, in order, ending with a nil
+   cursor, and together exactly the physical keys `-keys` lists."
+  [store]
+  (let [backing (:backing store)]
+    (doseq [sync? [true false]]
+      (testing (str "sync? " sync?)
+        (testing "an empty store is one terminal page"
+          (is (= [{:keys [] :cursor nil}] (page-all backing 3 sync?))))))
+    (k/multi-assoc store (into {} (map (fn [i] [i {:n i}])) (range 7)) {:sync? true})
+    (let [all-keys (vec (sl/-keys backing {:sync? true}))]
+      (is (= 7 (count all-keys)))
+      (doseq [sync? [true false]]
+        (testing (str "sync? " sync?)
+          (testing "several pages, the last one short"
+            (let [pages (page-all backing 3 sync?)]
+              (is (= [3 3 1] (mapv (comp count :keys) pages)))
+              (is (= [true true false] (mapv (comp some? :cursor) pages)))
+              (is (= (sort all-keys) (mapcat :keys pages)))))
+          (testing "a page that fills the limit exactly is followed by an empty terminal page"
+            (let [pages (page-all backing 7 sync?)]
+              (is (= [7 0] (mapv (comp count :keys) pages)))
+              (is (nil? (:cursor (peek pages))))))
+          (testing "one page holds everything when the limit is larger"
+            (is (= [{:keys (vec (sort all-keys)) :cursor nil}] (page-all backing 100 sync?))))
+          (testing "the default limit is 1000"
+            (is (= 7 (count (:keys (let [p (sl/-key-page-blobs backing nil {:sync? sync?})]
+                                     (if sync? p (<!! p)))))))))))
+    (testing "the store advertises key pages and serves logical metadata per page"
+      (is (k/paged-keys? store))
+      (let [page (k/key-page store nil {:sync? true :limit 4})]
+        (is (= 4 (count (:keys page))))
+        (is (every? (set (range 7)) (map :key (:keys page))))
+        (let [rest-page (<!! (k/key-page store (:cursor page) {:limit 4}))]
+          (is (nil? (:cursor rest-page)))
+          (is (= (set (range 7)) (set (map :key (concat (:keys page) (:keys rest-page)))))))))))
+
+(defn test-batch-delete
+  "The backing's native batch delete: present and missing keys are both
+   deleted, a batch larger than one statement is chunked, and a statement that
+   fails reports its keys as failed."
+  [store]
+  (let [backing (:backing store)]
+    (doseq [sync? [true false]]
+      (testing (str "sync? " sync?)
+        (k/multi-assoc store {:a 1 :b 2 :c 3} {:sync? true})
+        (let [present (vec (sl/-keys backing {:sync? true}))
+              ;; more keys than one DELETE takes on any database
+              missing (mapv #(str "missing-" % ".ksv") (range 10001))
+              requested (into present missing)
+              run (fn [backing ks]
+                    (if sync?
+                      (sl/-batch-delete-blobs backing ks {:sync? true})
+                      (<!! (sl/-batch-delete-blobs backing ks {:sync? false}))))
+              result (run backing requested)]
+          (is (= 3 (count present)))
+          (is (= {:deleted (set requested) :failed {}} result)
+              "present and missing keys are both deleted, and every key is accounted for")
+          (is (empty? (sl/-keys backing {:sync? true})))
+          (testing "a failing statement reports its keys as failed, not deleted"
+            (let [broken (assoc backing :table "konserve_no_such_table")
+                  result (run broken ["x.ksv" "y.ksv"])]
+              (is (= #{} (:deleted result)))
+              (is (= #{"x.ksv" "y.ksv"} (set (keys (:failed result)))))
+              (is (every? #(instance? Exception %) (vals (:failed result)))))))))
+    (testing "the store advertises batch deletion and deletes logical keys"
+      (is (k/batch-delete-capable? store))
+      (k/multi-assoc store {:x 1 :y 2} {:sync? true})
+      (is (= #{:x :y :never-written} (k/batch-dissoc store [:x :y :never-written] {:sync? true})))
+      (is (nil? (k/get store :x nil {:sync? true}))))))
+
+(defn test-gc-sweep-pages
+  "konserve.gc/sweep! through key pages and batch deletion: it never lists the
+   whole store, and deletes exactly the keys outside the whitelist."
+  [store]
+  (let [live (set (map #(keyword (str "live-" %)) (range 5)))
+        garbage (set (map #(keyword (str "garbage-" %)) (range 12)))
+        page-calls (atom 0)
+        batch-calls (atom 0)
+        key-page k/key-page
+        batch-dissoc k/batch-dissoc]
+    (doseq [sync? [true false]]
+      (testing (str "sync? " sync?)
+        (reset! page-calls 0)
+        (reset! batch-calls 0)
+        (k/multi-assoc store (into {} (map (fn [k] [k {:k k}])) (concat live garbage)) {:sync? true})
+        (let [cutoff (java.util.Date. (+ (System/currentTimeMillis) 60000))
+              deleted (with-redefs [k/keys (fn [& _] (throw (ex-info "full listing during a paged sweep" {})))
+                                    k/multi-dissoc (fn [& _] (throw (ex-info "atomic multi-dissoc during a sweep" {})))
+                                    k/key-page (fn [& args] (swap! page-calls inc) (apply key-page args))
+                                    k/batch-dissoc (fn [& args] (swap! batch-calls inc) (apply batch-dissoc args))]
+                        (if sync?
+                          (gc/sweep! store live cutoff 4 {:sync? true :page-size 3})
+                          (<!! (gc/sweep! store live cutoff 4 {:sync? false :page-size 3}))))]
+          (is (= garbage deleted) "exactly the unreachable keys are deleted")
+          (is (= live (set (map :key (k/keys store {:sync? true})))) "the reachable keys survive")
+          ;; 17 keys in pages of 3: six pages, the last one short
+          (is (= 6 @page-calls))
+          (is (pos? @batch-calls))
+          (is (satisfies? sl/PBatchDeleteBackingStore (:backing store))
+              "the batches went through the backing's own batch delete")
+          (k/multi-dissoc store (vec live) {:sync? true}))))))
+
+(defn test-batch-delete-reports-survivors
+  "A DELETE that succeeds but skips a row must not report that key deleted.
+   `protect!` installs a trigger that silently skips deleting the row
+   `store-key` (in production a row-level security policy can do the same); it
+   is called with the backing's connection, its table and that store key."
+  [store protect!]
+  (let [{:keys [connection table] :as backing} (:backing store)
+        protected-key (defaults/key->store-key :protected)
+        doomed-key (defaults/key->store-key :doomed)]
+    (k/multi-assoc store {:protected 1 :doomed 2} {:sync? true})
+    (protect! connection table protected-key)
+    (doseq [sync? [true false]]
+      (testing (str "sync? " sync?)
+        (let [ks [protected-key doomed-key "never-written.ksv"]
+              result (if sync?
+                       (sl/-batch-delete-blobs backing ks {:sync? true})
+                       (<!! (sl/-batch-delete-blobs backing ks {:sync? false})))]
+          (is (= #{doomed-key "never-written.ksv"} (:deleted result)))
+          (is (= #{protected-key} (set (keys (:failed result)))))
+          (is (= :konserve.jdbc/row-not-deleted (:type (ex-data (get (:failed result) protected-key))))))))
+    (is (= 1 (k/get store :protected nil {:sync? true})) "the protected row survived")
+    (testing "through the store, the batch fails and names the key it could not delete"
+      (let [e (try (k/batch-dissoc store [:protected] {:sync? true}) nil
+                   (catch Exception e e))]
+        (is (some? e))))))

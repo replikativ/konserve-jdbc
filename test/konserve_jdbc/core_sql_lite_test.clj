@@ -1,5 +1,6 @@
 (ns konserve-jdbc.core-sql-lite-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [next.jdbc :as jdbc]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test]]
             [konserve-jdbc.core :refer [release]]
@@ -14,6 +15,10 @@
                                         test-enumeration-does-not-break-fenced-writes
                                         test-multi-read-cannot-poison-a-fenced-write
                                         test-only-a-fenced-write-deposits
+                                        test-key-pages
+                                        test-batch-delete
+                                        test-gc-sweep-pages
+                                        test-batch-delete-reports-survivors
                                         default-num-keys]])
   (:import [java.util UUID]))
 
@@ -123,4 +128,46 @@
     (testing "Only a conditional write's own read deposits metadata on SQLite"
       (test-only-a-fenced-write-deposits #(store/connect-store spec {:sync? true})
                                          #(release % {:sync? true})))
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-key-pages-test
+  (let [spec (assoc db-spec :table "key_pages_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "Paged physical-key scan on SQLite"
+      (test-key-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-batch-delete-test
+  (let [spec (assoc db-spec :table "batch_delete_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "Non-atomic batch deletion on SQLite"
+      (test-batch-delete store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-gc-sweep-pages-test
+  (let [spec (assoc db-spec :table "gc_sweep_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "konserve.gc/sweep! pages and batch-deletes on SQLite"
+      (test-gc-sweep-pages store))
+    (release store {:sync? true})
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-batch-delete-survivor-test
+  (let [spec (assoc db-spec :table "batch_survivor_test")
+        _ (store/delete-store spec {:sync? true})
+        store (store/connect-store spec {:sync? true})]
+    (testing "A row a trigger keeps is reported failed, not deleted (SQLite)"
+      (test-batch-delete-reports-survivors
+       store
+       (fn [connection table store-key]
+         ;; RAISE(IGNORE) skips the row and lets the statement succeed
+         (jdbc/execute! connection [(str "CREATE TRIGGER keep_row BEFORE DELETE ON " table
+                                         " WHEN OLD.id = '" store-key "'"
+                                         " BEGIN SELECT RAISE(IGNORE); END")]))))
+    (release store {:sync? true})
     (store/delete-store spec {:sync? true})))
