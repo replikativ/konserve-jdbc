@@ -14,8 +14,16 @@ All notable, user-visible changes to konserve-jdbc are documented here.
   `k/keys` runs. A batch is one non-transactional `DELETE ... WHERE id IN (...)`
   per chunk (10000 keys on PostgreSQL/YugabyteDB, 1800 on SQL Server, 900
   elsewhere); missing rows count as deleted, and a chunk whose statement fails
-  reports its keys as failed while the other chunks still run. A page is not a
+  reports its keys as failed while the other chunks still run. A statement that
+  deletes fewer rows than it was given (a row-level security policy, a trigger)
+  has its surviving rows reported as failed, never as deleted. A page is not a
   snapshot. Requires konserve `0.9.407`.
+
+### Fixed
+- **SQL Server key listing compares the cursor as `varchar`.** The driver binds
+  strings as `nvarchar`, so `id > ?` compared under different rules than
+  `ORDER BY id` sorted, and a listing could skip a key at a batch boundary
+  (and lost the index seek). The cursor is now cast to the column's type.
 
 ### Fixed
 - **Works with konserve 0.9.385+.** konserve now probes the backing's
