@@ -4,6 +4,21 @@ All notable, user-visible changes to konserve-jdbc are documented here.
 
 ## Unreleased
 
+### Security
+- **c3p0 0.9.5.5 → 0.15.1.** c3p0 0.9.5.5 and its mchange-commons-java 0.2.19 have
+  remote-code-execution advisories (CVE-2026-27830, CVE-2026-55223 and two JNDI
+  issues in mchange-commons). konserve-jdbc depends on c3p0 at runtime, so every
+  consumer resolved them.
+- next.jdbc 1.4.72, konserve 0.9.415, superv.async 0.3.56. The `:dev` drivers
+  (PostgreSQL 42.7.15, H2 2.5.252, MySQL `com.mysql/mysql-connector-j` 9.7.0,
+  SQL Server 13.6.3, Derby 10.17.1.0, SQLite 3.54.1.0) move past their advisories;
+  they are not dependencies of the library. mssql-jdbc 10 and later encrypt by
+  default (`encrypt=true`); against a server with a self-signed certificate,
+  pass `trustServerCertificate=true` in a `:jdbcUrl`, e.g.
+  `"sqlserver://user:pass@host/db?trustServerCertificate=true"`, as the tests
+  now do. A driver property given as a key of a `:dbtype` spec does not reach
+  the driver: `next.jdbc.connection/->pool` hands it to c3p0 as a bean property.
+
 ### Added
 - **Bounded GC sweeps: key pages and batch deletion.** The backing implements
   konserve's `PKeyPageBackingStore` and `PBatchDeleteBackingStore`, so
