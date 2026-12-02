@@ -20,15 +20,13 @@
   (:import [java.util UUID]))
 
 (def db-spec
+  ;; A URL rather than :dbname/:host/...: mssql-jdbc 10+ encrypts by default
+  ;; and the CI server's certificate is self-signed, and a driver property
+  ;; reaches the connection only through the URL (`next.jdbc.connection/->pool`
+  ;; hands the other keys of a :dbtype spec to c3p0 as bean properties).
   {:backend :jdbc
    :dbtype "mssql"
-   :dbname "tempdb"
-   :host "localhost"
-   :user "sa"
-   :password "passwordA1!"
-   ;; mssql-jdbc 10+ encrypts by default; the CI server's certificate is
-   ;; self-signed.
-   :trustServerCertificate true
+   :jdbcUrl "mssql://sa:passwordA1!@localhost/tempdb?trustServerCertificate=true"
    :id (UUID/randomUUID)})
 
 (deftest jdbc-compliance-sync-test

@@ -14,7 +14,10 @@ All notable, user-visible changes to konserve-jdbc are documented here.
   SQL Server 13.6.3, Derby 10.17.1.0, SQLite 3.54.1.0) move past their advisories;
   they are not dependencies of the library. mssql-jdbc 10 and later encrypt by
   default (`encrypt=true`); against a server with a self-signed certificate,
-  add `:trustServerCertificate true` to the db-spec, as the tests now do.
+  pass `trustServerCertificate=true` in a `:jdbcUrl`, e.g.
+  `"sqlserver://user:pass@host/db?trustServerCertificate=true"`, as the tests
+  now do. A driver property given as a key of a `:dbtype` spec does not reach
+  the driver: `next.jdbc.connection/->pool` hands it to c3p0 as a bean property.
 
 ### Added
 - **Bounded GC sweeps: key pages and batch deletion.** The backing implements
