@@ -26,6 +26,9 @@
    :host "localhost"
    :user "sa"
    :password "passwordA1!"
+   ;; mssql-jdbc 10+ encrypts by default; the CI server's certificate is
+   ;; self-signed.
+   :trustServerCertificate true
    :id (UUID/randomUUID)})
 
 (deftest jdbc-compliance-sync-test

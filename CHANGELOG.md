@@ -12,7 +12,9 @@ All notable, user-visible changes to konserve-jdbc are documented here.
 - next.jdbc 1.4.72, konserve 0.9.414, superv.async 0.3.56. The `:dev` drivers
   (PostgreSQL 42.7.15, H2 2.5.252, MySQL `com.mysql/mysql-connector-j` 9.7.0,
   SQL Server 13.6.3, Derby 10.17.1.0, SQLite 3.54.1.0) move past their advisories;
-  they are not dependencies of the library.
+  they are not dependencies of the library. mssql-jdbc 10 and later encrypt by
+  default (`encrypt=true`); against a server with a self-signed certificate,
+  add `:trustServerCertificate true` to the db-spec, as the tests now do.
 
 ### Added
 - **Bounded GC sweeps: key pages and batch deletion.** The backing implements
