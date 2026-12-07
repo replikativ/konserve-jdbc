@@ -5,6 +5,7 @@
             [konserve.compliance-test :refer [compliance-test]]
             [konserve-jdbc.core :as jc :refer [release]]
             [konserve.core :as k]
+            [konserve.secret :as secret]
             [konserve.store :as store]
             [konserve.impl.storage-layout :as sl]
             [konserve-jdbc.util :refer [with-dir test-multi-operations-sync
@@ -22,6 +23,9 @@
                                         test-gc-sweep-pages
                                         default-num-keys]])
   (:import [java.util UUID]
+           [java.util.logging Handler Logger SimpleFormatter]
+           [com.mchange.v2.log MLog]
+           [com.mchange.v2.log.jdk14logging Jdk14MLog]
            [com.mchange.v2.c3p0 C3P0Registry]))
 
 (use-fixtures :once (partial with-dir "./tmp/h2"))
@@ -206,6 +210,73 @@
 (defn- roundtrips? [store k]
   (k/assoc store k {:written k} {:sync? true})
   (= {:written k} (k/get store k nil {:sync? true})))
+
+(deftest wrapped-credentials-test
+  (let [password "h2-wrapped-password"
+        wrong-password "h2-wrong-password"
+        inline-password "h2-url-password"
+        value (atom password)
+        password-ref (secret/ref #(deref value))
+        opts {:sync? true}
+        spec {:backend :jdbc
+              :id (random-uuid)
+              :jdbcUrl (secret/secret "jdbc:h2:./tmp/h2/wrapped;DB_CLOSE_ON_EXIT=FALSE")
+              :user (secret/secret "sa")
+              :password password-ref
+              :acquireRetryAttempts 1
+              :breakAfterAcquireFailure true}
+        messages (atom [])
+        formatter (SimpleFormatter.)
+        logger (Logger/getLogger "com.mchange")
+        handler (proxy [Handler] []
+                  (publish [record] (swap! messages conj (.format formatter record)))
+                  (flush [])
+                  (close []))
+        prior (MLog/forceMLog (Jdk14MLog.))]
+    (.addHandler logger handler)
+    (try
+      (let [st (store/create-store spec opts)]
+        (try
+          (is (store/-secret-aware? :jdbc))
+          (is (identical? password-ref (get-in st [:backing :db-spec :password])))
+          (is (roundtrips? st :with-secret))
+          (is (true? (store/store-exists? spec opts)))
+          (doseq [x [st (:backing st) (jc/pool-status) @jc/pool]]
+            (is (not (str/includes? (pr-str x) password))))
+          (testing "a wrong password for the same URL cannot reuse an authenticated pool"
+            (doseq [bad-spec [(assoc spec :password (secret/secret wrong-password))
+                              (assoc spec :jdbcUrl
+                                     (secret/secret (str "jdbc:h2:./tmp/h2/wrapped;invalid-" inline-password)))]]
+              (let [e (try
+                        (store/connect-store bad-spec opts)
+                        nil
+                        (catch clojure.lang.ExceptionInfo e e))]
+                (is (= :konserve-jdbc.core/connect-failed (:type (ex-data e))))
+                (is (not-any? #(str/includes? (pr-str [(ex-data e) e]) %)
+                              [password wrong-password inline-password])))))
+          (finally
+            (store/delete-store spec opts)
+            (reset! value nil)
+            (is (= :closed (store/release-store spec st opts))))))
+      (is (some #(str/includes? % "Initializing c3p0 pool") @messages))
+      (is (not-any? #(str/includes? (pr-str @messages) %)
+                    [password wrong-password inline-password]))
+      (finally
+        (.removeHandler logger handler)
+        (MLog/forceMLog prior)))))
+
+(deftest username-is-the-user-test
+  (testing "`:username` still names the user, as next.jdbc's pool accepted it"
+    (let [spec {:backend :jdbc :id (random-uuid)
+                :jdbcUrl "jdbc:h2:./tmp/h2/username;DB_CLOSE_ON_EXIT=FALSE"
+                :username "sa" :password ""}
+          st (store/create-store spec {:sync? true})]
+      (try
+        (is (roundtrips? st :with-username))
+        (is (secret/credential? (get-in st [:backing :db-spec :user])))
+        (finally
+          (store/delete-store spec {:sync? true})
+          (store/release-store spec st {:sync? true}))))))
 
 (deftest pool-is-refcounted-test
   (testing "two stores on one database share one pool, released independently"

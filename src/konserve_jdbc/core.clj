@@ -1,12 +1,12 @@
 (ns konserve-jdbc.core
   "Address globally aggregated immutable key-value stores(s)."
   (:require [konserve.protocols :as protocols]
+            [konserve.secret :as secret]
             [konserve.impl.defaults :refer [connect-default-store normalize-store-config]]
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PMultiWriteBackingStore PMultiReadBackingStore
                                                   PBatchDeleteBackingStore PKeyPageBackingStore
-                                                  PReadMissSafe store-key-not-found-ex
-                                                  -delete-store]]
+                                                  PReadMissSafe store-key-not-found-ex]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
             [konserve.store :as store]
             [superv.async :refer [go-try- <?-]]
@@ -16,11 +16,14 @@
             [next.jdbc.connection :as connection]
             [replikativ.logging :as log]
             [hasch.core :as hasch]
+            [clojure.java.data :as java-data]
             [clojure.string :as str])
   (:import [java.sql Blob]
-           [com.mchange.v2.c3p0 ComboPooledDataSource PooledDataSource]
+           [com.mchange.v2.c3p0 ComboPooledDataSource DriverManagerDataSource
+            PooledDataSource WrapperConnectionPoolDataSource]
+           [javax.sql DataSource]
            (java.io ByteArrayInputStream)
-           (java.sql Connection)))
+           (java.sql Connection SQLException)))
 
 (set! *warn-on-reflection* 1)
 
@@ -75,21 +78,105 @@
   [:maxPoolSize :minPoolSize :initialPoolSize :acquireIncrement
    :checkoutTimeout :maxIdleTime :maxStatements :numHelperThreads])
 
-(defn- redact-jdbc-url [url]
-  (some-> url
-          ;; URI user-info, e.g. //alice:secret@host or //alice@host
-          (str/replace #"(?i)(//)[^/@]+@" "$1<redacted>@")
-          ;; Common query-string and semicolon-separated JDBC properties.
-          (str/replace #"(?i)([?;&](?:user|username|password|passwd|pwd|access[_-]?token)=)[^;&]*"
-                       "$1<redacted>")))
+(def ^:private jdbc-credential-keys
+  (into protocols/credential-keys
+        [:user :username :overrideDefaultUser :overrideDefaultPassword]))
+
+(def ^:private jdbc-address-keys
+  [:dbtype :dbname :host :port :classname :dbname-separator :host-prefix :property-separator])
+
+(def ^:private driver-keys
+  [:jdbcUrl :user :password :properties :driverClass :forceUseNamedDriverClass])
+
+(def ^:private pool-identity-keys
+  (into jdbc-address-keys
+        (concat driver-keys [:overrideDefaultUser :overrideDefaultPassword])))
+
+(defonce ^:private pool-key-salt (random-uuid))
+
+(defn- protect-spec [db-spec]
+  ;; next.jdbc accepted `:username` for `:user`; keep doing so.
+  (let [db-spec (cond-> db-spec
+                  (and (contains? db-spec :username) (not (contains? db-spec :user)))
+                  (-> (assoc :user (:username db-spec)) (dissoc :username)))]
+    (reduce-kv (fn [spec k v]
+                 (cond
+                   ;; c3p0 accepts both a map and java.util.Properties here.
+                   (and (= k :properties) (instance? java.util.Map v))
+                   (assoc spec k (into {} (map (fn [[k v]]
+                                                 [k (if (string? v) (secret/secret v) v)]))
+                                       v))
+
+                   (and (string? v)
+                        (or (jdbc-credential-keys k)
+                            (and (= k :uri) (secret/uri-userinfo? v))
+                            (and (= k :dbname)
+                                 (re-find #"(?i)//[^/@]+@|[?;&](?:user|username|password|passwd|pwd|(?:access[_-]?)?token)=" v))))
+                   (assoc spec k (secret/secret v))
+
+                   :else spec))
+               db-spec db-spec)))
 
 (defn- diagnostic-spec
   "Credential-free subset of a db spec suitable for status output and logs."
   [db-spec]
-  (cond-> (select-keys db-spec
-                       (into [:dbtype :jdbcUrl :host :port :dbname :classname]
-                             pool-config-keys))
-    (:jdbcUrl db-spec) (update :jdbcUrl redact-jdbc-url)))
+  (into {}
+        (remove (comp secret/credential? val))
+        (select-keys (protect-spec db-spec)
+                     (into [:dbtype :host :port :dbname :classname] pool-config-keys))))
+
+(defn- map-spec-values [f db-spec]
+  (reduce-kv (fn [spec k v]
+               (assoc spec k (if (and (= k :properties) (map? v))
+                               (update-vals v f)
+                               (f v))))
+             db-spec db-spec))
+
+(declare conditional-write-domain)
+
+(defn- prepare-spec [db-spec]
+  (if-let [url (some-> (or (:jdbcUrl db-spec) (:jdbc-url db-spec)
+                           (:connection-uri db-spec))
+                       secret/reveal)]
+    (try
+      (let [dbtype (some-> (re-find #"^(?:jdbc:)?([^:]+):" url) second
+                           (str/replace #"^postgres$" "postgresql"))
+            ;; Native JDBC URLs can have driver-specific syntax. Only convert
+            ;; the legacy URI form that next.jdbc accepts.
+            jdbc-url (if (or (not (str/starts-with? url "jdbc:"))
+                             (secret/uri-userinfo? url))
+                       (let [spec (connection/uri->db-spec url)
+                             port (:port spec)]
+                         (connection/jdbc-url
+                          (assoc spec :dbtype dbtype
+                                 :port (if (pos? port) port
+                                           (get-in connection/dbtypes [dbtype :port])))))
+                       url)]
+        (cond-> (-> db-spec
+                    (dissoc :jdbc-url :connection-uri)
+                    (assoc :jdbcUrl (secret/secret jdbc-url)
+                           :dbtype (if (contains? connection/dbtypes dbtype)
+                                     dbtype (:dbtype db-spec))))
+          (#{"h2" "sqlite"} dbtype)
+          (vary-meta assoc ::write-domain
+                     (conditional-write-domain
+                      {:dbtype dbtype :dbname (subs jdbc-url (+ 6 (count dbtype)))}))))
+      (catch Exception _
+        (throw (ex-info "Invalid JDBC URL." {:type ::invalid-url}))))
+    (let [{:keys [dbtype dbname]} db-spec]
+      (cond-> db-spec
+        (and (#{"h2" "sqlite"} dbtype) (secret/credential? dbname))
+        (vary-meta assoc ::write-domain
+                   (conditional-write-domain {:dbtype dbtype :dbname (secret/reveal dbname)}))))))
+
+(defn- resolved-spec [db-spec]
+  ;; Resolve refs once so the pool key and the driver's configuration agree,
+  ;; even if a credential rotates while the pool is opening.
+  (let [spec (protect-spec db-spec)]
+    (prepare-spec
+     (merge spec
+            (map-spec-values #(if (secret/ref? %) (secret/secret (secret/reveal %)) %)
+                             (select-keys spec pool-identity-keys))))))
 
 ;; Each unique connection will have its own pool. `:sync?` is deliberately not
 ;; part of the key: it changes nothing about how c3p0 talks to the database, and
@@ -98,29 +185,76 @@
 ;; when handed the caller's own spec, which `connect-store` never saw with
 ;; `:sync?` on it.
 (defn- pool-key [db-spec]
-  (keyword
-   (str (hasch/uuid  (select-keys db-spec [:dbtype :jdbcUrl :host :port :user :password :dbname])))))
+  (let [identity (map-spec-values secret/reveal (select-keys db-spec pool-identity-keys))]
+    (keyword (str (hasch/uuid [pool-key-salt identity])))))
+
+(defn- sql-state [^SQLException e]
+  (some->> (.getSQLState e) (re-matches #"[A-Z0-9]{5}")))
+
+(defn- sql-error [message ^SQLException e]
+  (SQLException. ^String message ^String (sql-state e) (.getErrorCode e)))
+
+(defn- driver-connection [^DriverManagerDataSource ds user password]
+  (try
+    (if user (.getConnection ds user password) (.getConnection ds))
+    (catch SQLException e
+      (throw (sql-error "JDBC driver could not open a connection." e)))
+    (catch Exception _
+      (throw (SQLException. "JDBC driver could not open a connection.")))))
+
+(defn- driver-datasource [db-spec]
+  (let [spec (map-spec-values secret/reveal (select-keys db-spec pool-identity-keys))
+        url (or (:jdbcUrl spec) (connection/jdbc-url (select-keys spec jdbc-address-keys)))
+        ds (DriverManagerDataSource. false)
+        default-user (:overrideDefaultUser spec)
+        default-password (:overrideDefaultPassword spec)]
+    (java-data/set-properties ds (assoc (select-keys spec driver-keys) :jdbcUrl url))
+    ;; c3p0 logs acquisition failures on its own threads. Give it a datasource
+    ;; with safe diagnostics and keep raw driver exceptions on this side.
+    (reify DataSource
+      (getConnection [_]
+        (driver-connection ds default-user default-password))
+      (getConnection [_ user password]
+        (driver-connection ds user password))
+      (getLoginTimeout [_] (.getLoginTimeout ds))
+      (setLoginTimeout [_ secs] (.setLoginTimeout ds secs))
+      (getLogWriter [_] (.getLogWriter ds))
+      (setLogWriter [_ writer] (.setLogWriter ds writer))
+      (getParentLogger [_] (.getParentLogger ds))
+      (isWrapperFor [this iface] (.isInstance ^Class iface this))
+      (unwrap [this iface]
+        (if (.isInstance ^Class iface this)
+          this
+          (throw (SQLException. "JDBC datasource does not implement the requested interface.")))))))
+
+(defn- close-datasource! [^PooledDataSource ds]
+  (try
+    (.close ds)
+    (catch Exception _
+      (log/warn :konserve.jdbc/pool-close-failed "Could not close JDBC pool."))))
 
 (defn- build-pool
   "Open a c3p0 pool for `db-spec`. Called at most once per registry entry, from
    inside the entry's delay."
   [db-spec]
-  (let [ds ^PooledDataSource (connection/->pool ComboPooledDataSource db-spec)]
+  (let [ds (ComboPooledDataSource.)]
     (try
+      (java-data/set-properties ds (apply dissoc db-spec (concat pool-identity-keys jdbc-credential-keys)))
+      (.setNestedDataSource ^WrapperConnectionPoolDataSource (.getConnectionPoolDataSource ds)
+                            (driver-datasource db-spec))
       ;; fail fast on a bad spec rather than at first use
       (.close (jdbc/get-connection ds))
-      (let [hook (Thread. ^Runnable (fn [] (.close ds)))]
+      (let [hook (Thread. ^Runnable (fn [] (close-datasource! ds)))]
         (.addShutdownHook (Runtime/getRuntime) hook)
         {:datasource ds :hook hook})
       (catch Throwable t
-        ;; `connection/->pool` registers the datasource with c3p0 before the
-        ;; first checkout. Without this close, every failed retry leaves a
-        ;; datasource and its helper threads reachable from C3P0Registry.
-        (try
-          (.close ds)
-          (catch Throwable close-error
-            (.addSuppressed t close-error)))
-        (throw t)))))
+        ;; A failed checkout must still release c3p0's registry entry.
+        (close-datasource! ds)
+        (cond
+          (instance? SQLException t) (throw (sql-error "Could not open JDBC pool." t))
+          (instance? Exception t) (throw (ex-info "Could not configure JDBC pool."
+                                                  {:type ::pool-configuration-failed}))
+          :else (throw t))))))
 
 (defn- close-pool-entry!
   "Close the DataSource behind a registry entry and drop its shutdown hook.
@@ -128,17 +262,14 @@
    close."
   [{:keys [pool] :as _entry}]
   (when (and pool (realized? pool))
-    (let [{:keys [^PooledDataSource datasource ^Thread hook]} @pool]
+    (let [{:keys [datasource ^Thread hook]} @pool]
       (when hook
         (try
           (.removeShutdownHook (Runtime/getRuntime) hook)
           ;; the JVM is already shutting down; the hook is running or about to
           (catch IllegalStateException _e nil)))
       (when datasource
-        (try
-          (.close datasource)
-          (catch Exception e
-            (log/warn :konserve.jdbc/pool-close-failed {:error e})))))))
+        (close-datasource! datasource)))))
 
 (defn- probe-pool
   "Liveness probe: check a connection out of the pool and hand it straight back.
@@ -196,7 +327,7 @@
     (swap! retired-pools dissoc (:pool entry))))
 
 (defn- acquire-pool
-  "Like `get-connection`, but returns `[datasource pool-token]`. The token
+  "Like `get-connection`, but returns `[datasource pool-token id]`. The token
    identifies the registry entry the reference was taken against, so a later
    release can tell whether it still refers to the same pool (see `release`)."
   ([db-spec] (acquire-pool db-spec 0))
@@ -208,8 +339,7 @@
                                 (catch Throwable t
                                   (drop-reference! id entry)
                                   (throw t)))]
-     (if-let [probe-error (and (:validate-pool? db-spec)
-                               (probe-pool datasource))]
+     (if (and (:validate-pool? db-spec) (probe-pool datasource))
        ;; The pool was closed under us. Drop the dead entry -- other holders are
        ;; holding the same dead DataSource -- and build a fresh one. One retry:
        ;; a pool that dies twice in a row is a broken database, not a stale
@@ -228,9 +358,8 @@
            (throw (ex-info "JDBC pool failed its liveness probe after being rebuilt."
                            {:type :konserve.jdbc/pool-validation-failed
                             :pool id
-                            :attempt attempt}
-                           probe-error))))
-       [datasource (:pool entry)]))))
+                            :attempt attempt}))))
+       [datasource (:pool entry) id]))))
 
 (defn get-connection
   "Return the pooled DataSource for `db-spec`, opening it if needed, and take a
@@ -241,24 +370,10 @@
    before it is handed out and rebuilt if it has been closed out of band. The
    probe costs a connection checkout per connect, so it is off by default."
   [db-spec]
-  (first (acquire-pool db-spec)))
+  (first (acquire-pool (resolved-spec db-spec))))
 
-(defn release-pool!
-  "Give back one reference to the pool for `db-spec`. Closes and forgets the
-   pool when the last reference goes. Returns `:closed`, `:retained` or
-   `:absent`.
-
-   `:force? true` closes the pool no matter how many stores still hold it. That
-   is the old, unconditional behaviour -- a footgun on a shared database, and
-   only appropriate when shutting the whole process down.
-
-   `:token` is the token `acquire-pool` handed out with the reference. It makes
-   releases generation-safe: a holder of a retired pool decrements that retired
-   generation, never the replacement active under the same key. `:stale` means
-   the referenced generation has already been forcibly closed."
-  [db-spec & {:keys [force? token]}]
-  (let [id (pool-key db-spec)
-        [result entry]
+(defn- release-pool-reference! [id force? token]
+  (let [[result entry]
         (locking pool-lock
           (let [active (get @pool id)
                 [location entry]
@@ -286,13 +401,29 @@
     (when entry (close-pool-entry! entry))
     result))
 
+(defn release-pool!
+  "Give back one reference to the pool for `db-spec`. Closes and forgets the
+   pool when the last reference goes. Returns `:closed`, `:retained` or
+   `:absent`.
+
+   `:force? true` closes the pool no matter how many stores still hold it. That
+   is the old, unconditional behaviour -- a footgun on a shared database, and
+   only appropriate when shutting the whole process down.
+
+   `:token` is the token `acquire-pool` handed out with the reference. It makes
+   releases generation-safe: a holder of a retired pool decrements that retired
+   generation, never the replacement active under the same key. `:stale` means
+   the referenced generation has already been forcibly closed."
+  [db-spec & {:keys [force? token]}]
+  (release-pool-reference! (pool-key (resolved-spec db-spec)) force? token))
+
 (defn remove-from-pool
   "Retire the active pool for `db-spec` without interrupting its holders, so the
    next `connect-store` builds a fresh generation. The retired pool remains
    reference counted and closes when its final original holder releases it."
   [db-spec]
-  (locking pool-lock
-    (let [id (pool-key db-spec)]
+  (let [id (pool-key (resolved-spec db-spec))]
+    (locking pool-lock
       (when-let [entry (get @pool id)]
         (swap! pool dissoc id)
         (swap! retired-pools assoc (:pool entry) (assoc entry :id id))))
@@ -822,9 +953,8 @@
 ;; Per-store lifecycle state lives in the record's *metadata* under `:state`,
 ;; not in a further field. The atom carries `:released?` -- so a second
 ;; `release` of the same store cannot hand back a reference it no longer
-;; holds -- and `:pool`, the registry token the store's reference was taken
-;; against (see `release-pool!`). Absent for backings built by hand, which then
-;; release without the stale check.
+;; holds -- and the pool's id and generation. This lets a store release its
+;; reference even after a SecretRef rotates or becomes unavailable.
 (defrecord JDBCTable [db-spec connection table read-cache]
   ;; The database evaluates the comparison — one statement, atomic on its own — so
   ;; konserve adds no mechanism of its own: no sidecar row, no lock. Declared
@@ -833,8 +963,8 @@
   protocols/PSelfConditionalWrite
 
   protocols/PConditionalWrite
-  (-conditional-write-domain [_]
-    (conditional-write-domain db-spec))
+  (-conditional-write-domain [this]
+    (or (::write-domain (meta this)) (conditional-write-domain db-spec)))
 
   PBackingStore
   (-create-blob [this store-key env]
@@ -1135,45 +1265,30 @@
 (extend-type JDBCTable
   PReadMissSafe)
 
-(defn- prepare-spec [db]
-  ;; next.jdbc does not officially support the credentials in the format: driver://user:password@host/db
-  ;; connection/uri->db-spec makes is possible but is rough around the edges
-  ;; https://github.com/seancorfield/next-jdbc/issues/229
-  (if-not (contains? db :jdbcUrl)
-    db
-    (let [old-url (:jdbcUrl db)
-          spec (connection/uri->db-spec old-url) ;; set port to -1 if none is in the url
-          port (:port spec)
-          new-spec  (-> spec
-                        (update :dbtype #(str/replace % #"postgres$" "postgresql")) ;the postgres driver does not support long blob
-                        (assoc  :port (if (pos? port)
-                                        port
-                                        (-> connection/dbtypes
-                                            (get (:dbtype spec))
-                                            :port))))
-          final-jdbc-url (-> new-spec connection/jdbc-url)
-          final-spec (assoc db :jdbcUrl final-jdbc-url :dbtype (:dbtype new-spec))]
-      final-spec)))
+(defn- connection-error [^SQLException e]
+  (ex-info "Could not connect JDBC store."
+           {:type ::connect-failed
+            :sql-state (sql-state e)
+            :error-code (.getErrorCode e)}))
 
 (defn connect-store [db-spec & {:keys [table opts]
                                 :as params}]
   (let [table (or table (:table db-spec) default-table)
-        db-spec (prepare-spec db-spec)]
-    (when-not (:dbtype db-spec)
+        db-spec (protect-spec db-spec)
+        prepared (resolved-spec db-spec)
+        dbtype (:dbtype prepared)
+        params (store/wrap-credentials params)]
+    (when-not dbtype
       (throw (ex-info ":dbtype must be explicitly declared" {:options dbtypes})))
 
-    (when-not (supported-dbtypes (:dbtype db-spec))
-      (log/warn :konserve.jdbc/unsupported-dbtype {:dbtype (:dbtype db-spec) :supported supported-dbtypes}))
+    (when-not (supported-dbtypes dbtype)
+      (log/warn :konserve.jdbc/unsupported-dbtype {:dbtype dbtype :supported supported-dbtypes}))
 
     (System/setProperties
      (doto (java.util.Properties. (System/getProperties))
        (.put "com.mchange.v2.log.MLog" "com.mchange.v2.log.slf4j.Slf4jMLog")))
 
     (let [complete-opts (merge {:sync? true} opts)
-          db-spec (if (:dbtype db-spec)
-                    db-spec
-                    (assoc db-spec :dbtype (:subprotocol db-spec)))
-          db-spec (assoc db-spec :sync? (:sync? complete-opts))
           ;; Config is refused BEFORE a pool reference is taken: a throw past
           ;; this point has to hand the reference back, and this one does not
           ;; need one in the first place.
@@ -1195,10 +1310,7 @@
                                    "updated in place; the rename this layout needs collides with "
                                    "the primary key, and a conditional write could not be fenced.")
                               {:type :konserve.jdbc/unsupported-config
-                               :config (:config params)})))
-          [^PooledDataSource connection pool-token] (acquire-pool db-spec)
-          backing (with-meta (JDBCTable. db-spec connection table (atom {}))
-                    {:state (atom {:released? false :pool pool-token})})
+                               :config {:in-place? false}})))
           ;; `:config` IS forwarded now. It used to be dissoc'd, so the
           ;; literal above always won and compression and encryption could not
           ;; be configured at all -- the blob header carried a 0 whatever was
@@ -1225,16 +1337,26 @@
                      (update-in [:config :encoding]
                                 #(merge {:serializer :FressianSerializer} %))
                      (update :buffer-size #(or % (* 1024 1024)))
-                     (assoc :opts complete-opts))]
+                     (assoc :opts complete-opts))
+          [connection pool-token id] (try
+                                       (acquire-pool prepared)
+                                       (catch SQLException e
+                                         (throw (connection-error e))))
+          backing (with-meta (JDBCTable. (assoc db-spec :dbtype dbtype :sync? (:sync? complete-opts))
+                                         connection table (atom {}))
+                    {:state (atom {:released? false :pool pool-token :pool-id id})
+                     ::write-domain (::write-domain (meta prepared))})]
       ;; The reference was taken above; if building the store on top of it
       ;; fails, hand it straight back. Otherwise every failed connect -- a bad
       ;; table name, a privilege error, a retry loop against a flaky database --
       ;; pins the shared pool open with a reference nobody can release.
-      (try
-        (connect-default-store backing config)
-        (catch Throwable t
-          (release-pool! db-spec :token pool-token)
-          (throw t))))))
+      (async+sync (:sync? complete-opts) *default-sync-translation*
+                  (go-try-
+                   (try
+                     (<?- (connect-default-store backing config))
+                     (catch Throwable t
+                       (release-pool-reference! id false pool-token)
+                       (throw (if (instance? SQLException t) (connection-error t) t)))))))))
 
 (def connect-jdbc-store connect-store) ;; this is the new standard approach for store. Old signature remains for backwards compatability. 
 
@@ -1262,9 +1384,17 @@
                                 (:released? (first (swap-vals! state assoc :released? true))))]
                  (if already?
                    :already-released
-                   (release-pool! (:db-spec backing)
-                                  :force? (:force? env)
-                                  :token (some-> state deref :pool)))))))
+                   (if-let [{:keys [pool-id pool]} (some-> state deref)]
+                     (release-pool-reference! pool-id (:force? env) pool)
+                     (release-pool! (:db-spec backing) :force? (:force? env))))))))
+
+(defn- open-connection ^Connection [db-spec]
+  (try
+    (jdbc/get-connection (map-spec-values secret/reveal db-spec))
+    (catch SQLException e
+      (throw (connection-error e)))
+    (catch Exception _
+      (throw (ex-info "Could not configure JDBC connection." {:type ::connection-configuration-failed})))))
 
 (defn delete-store
   "Drop the store's table. Uses a connection of its own rather than the shared
@@ -1275,14 +1405,20 @@
         table (or table (:table db-spec) default-table)
         ;; the prepared spec, so `:jdbcUrl`-only callers get their dialect
         ;; normalised (`postgres` -> `postgresql`) before the DROP is built
-        prepared (prepare-spec db-spec)
-        connection (jdbc/get-connection prepared)
-        backing (JDBCTable. prepared connection table (atom {}))]
-    (-delete-store backing complete-opts)))
+        prepared (resolved-spec db-spec)]
+    (async+sync (:sync? complete-opts) *default-sync-translation*
+                (go-try-
+                 (with-open [connection (open-connection prepared)]
+                   (try
+                     (jdbc/execute! connection (delete-statement (:dbtype prepared) table))
+                     (catch SQLException e
+                       (throw (sql-error "Could not drop JDBC store table." e)))))))))
 
 ;; =============================================================================
 ;; Multimethod Registration for konserve.store dispatch
 ;; =============================================================================
+
+(defmethod store/-secret-aware? :jdbc [_] true)
 
 (defmethod store/-connect-store :jdbc
   [{:keys [dbtype dbname table] :as config} opts]
@@ -1297,7 +1433,7 @@
                (connect-store config))))
 
 (defmethod store/-store-exists? :jdbc
-  [{:keys [dbtype table] :as config} opts]
+  [{:keys [table] :as config} opts]
   ;; A JDBC table is the PHYSICAL store boundary, just as a directory is for the
   ;; filestore. `:id` is Konserve's logical coordination identity; it does not
   ;; namespace rows in this backend. Consequently existence is deliberately a
@@ -1306,10 +1442,10 @@
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                (let [table (or table default-table)
-                     db-spec (prepare-spec config)
-                     connection (jdbc/get-connection db-spec)]
+                     db-spec (resolved-spec config)
+                     connection (open-connection db-spec)]
                  (try
-                   (let [result (jdbc/execute! connection (table-exists-query dbtype table))]
+                   (let [result (jdbc/execute! connection (table-exists-query (:dbtype db-spec) table))]
                      (some? result))
                    (catch Exception _e
                      false)
