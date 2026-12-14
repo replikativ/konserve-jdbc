@@ -2,8 +2,11 @@
   (:require [next.jdbc :as jdbc]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.core.async :refer [<!!]]
+            [clojure.string :as str]
+            [konserve.core :as k]
             [konserve.compliance-test :refer [compliance-test]]
             [konserve-jdbc.core :refer [release]]
+            [konserve.secret :as secret]
             [konserve.store :as store]
             [konserve-jdbc.util :refer [with-dir test-multi-operations-sync
                                         test-multi-operations-async
@@ -29,6 +32,35 @@
    :dbtype "sqlite"
    :dbname "./tmp/sql/konserve"
    :id (UUID/randomUUID)})
+
+(deftest wrapped-passwords-use-distinct-pools-test
+  (let [url "jdbc:sqlite:./tmp/sql/wrapped"
+        password "sqlite-first-password"
+        other-password "sqlite-second-password"
+        opts {:sync? true}
+        spec (-> db-spec
+                 (dissoc :dbtype :dbname)
+                 (assoc :jdbc-url (secret/secret url) :password (secret/secret password)))
+        a (store/connect-store spec opts)]
+    (try
+      (let [b (store/connect-store (assoc spec :password (secret/secret other-password)) opts)]
+        (try
+          (let [c (store/connect-store (-> spec
+                                           (dissoc :jdbc-url)
+                                           (assoc :connection-uri url :password password))
+                                       opts)]
+            (try
+              (is (not (identical? (get-in a [:backing :connection]) (get-in b [:backing :connection]))))
+              (is (identical? (get-in a [:backing :connection]) (get-in c [:backing :connection])))
+              (k/assoc a :shared {:value 42} opts)
+              (is (= {:value 42} (k/get b :shared nil opts)))
+              (is (secret/secret? (get-in a [:backing :db-spec :jdbc-url])))
+              (is (not-any? #(str/includes? (pr-str [a b c]) %) [password other-password]))
+              (finally (release c opts))))
+          (finally (release b opts))))
+      (finally
+        (release a opts)
+        (store/delete-store spec opts)))))
 
 (deftest jdbc-compliance-sync-test
   (let [spec (assoc db-spec :table "compliance_test")

@@ -5,6 +5,11 @@ All notable, user-visible changes to konserve-jdbc are documented here.
 ## Unreleased
 
 ### Security
+- **Secret-wrapped JDBC credentials.** The JDBC backend accepts Konserve
+  `Secret` and `SecretRef` values and still accepts plain strings. The store
+  keeps credentials wrapped, connection failures omit raw driver diagnostics,
+  and pools use a process-local digest to distinguish credentials when sharing
+  connections.
 - **c3p0 0.9.5.5 → 0.15.1.** c3p0 0.9.5.5 and its mchange-commons-java 0.2.19 have
   remote-code-execution advisories (CVE-2026-27830, CVE-2026-55223 and two JNDI
   issues in mchange-commons). konserve-jdbc depends on c3p0 at runtime, so every
