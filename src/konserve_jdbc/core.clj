@@ -1390,7 +1390,7 @@
 
 (defn- open-connection ^Connection [db-spec]
   (try
-    (jdbc/get-connection (map-spec-values secret/reveal db-spec))
+    (.getConnection ^DataSource (driver-datasource db-spec))
     (catch SQLException e
       (throw (connection-error e)))
     (catch Exception _
@@ -1424,13 +1424,13 @@
   [{:keys [dbtype dbname table] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (connect-store config))))
+               (connect-store (dissoc config :config) :config (:config config)))))
 
 (defmethod store/-create-store :jdbc
   [{:keys [dbtype dbname table] :as config} opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (connect-store config))))
+               (connect-store (dissoc config :config) :config (:config config)))))
 
 (defmethod store/-store-exists? :jdbc
   [{:keys [table] :as config} opts]

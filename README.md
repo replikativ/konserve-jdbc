@@ -293,8 +293,17 @@ there unreliable.
   and the primary key rejects it whenever the destination exists — so the second
   write to any key failed, with or without fencing. It is now an error rather
   than a surprise.
-- **`:jdbcUrl` with H2 does not work** (pre-existing): `connection/uri->db-spec`
-  returns no `:dbtype` for `jdbc:h2:` URLs. Use `:dbtype "h2"` with `:dbname`.
+
+## Credentials
+
+Use `:password (konserve.secret/ref {:env "DB_PASSWORD"})` or wrap a literal
+with `konserve.secret/secret`. A connection resolves references before
+selecting its pool. Use the same config for existence checks and deletion.
+
+Prefer keyword keys such as `:properties {:user "app" :password password}`.
+Konserve strips known keyword credentials from the config attached to the
+store. Wrap sensitive values under driver-specific or string keys explicitly.
+Convert Java Properties to a Clojure map before passing them to the store API.
 
 ## Connection Pools and Multi-tenancy
 

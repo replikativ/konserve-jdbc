@@ -492,3 +492,26 @@
       (test-gc-sweep-pages store))
     (release store {:sync? true})
     (store/delete-store spec {:sync? true})))
+
+(deftest driver-properties-and-encryption-test
+  (let [opts {:sync? true}
+        key (secret/secret (apply str (repeat 64 "a")))
+        spec {:backend :jdbc :id (random-uuid)
+              :jdbcUrl "jdbc:h2:./tmp/h2/properties;DB_CLOSE_ON_EXIT=FALSE"
+              :properties {:user "sa" :password (secret/from-fn (constantly "h2-example"))}
+              :config {:encoding {:encryptor {:type :aes-gcm :key key}}}}]
+    (try
+      (let [st (store/create-store spec opts)]
+        (try
+          (is (= key (get-in st [:config :encryptor :key])))
+          (is (not (contains? (:properties (store/store-config st)) :password)))
+          (is (not (str/includes? (pr-str st) "h2-example")))
+          (k/assoc st :example 42 opts)
+          (is (true? (store/store-exists? spec opts)))
+          (finally (store/release-store spec st opts))))
+      (let [st (store/connect-store spec opts)]
+        (try
+          (is (= 42 (k/get st :example nil opts)))
+          (finally (store/release-store spec st opts))))
+      (finally (store/delete-store spec opts)))
+    (is (false? (store/store-exists? spec opts)))))
