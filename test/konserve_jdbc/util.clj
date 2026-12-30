@@ -207,6 +207,7 @@
       (is (k/conditional-write? a) "the store must declare conditional-write support")
       (is (= expected-domain (k/conditional-write-domain a)))
       (is (k/conditional-write? a expected-domain))
+      (is (k/conditional-dissoc? a) "the store must declare conditional-delete support")
       (ct/conditional-write-compliance-test a)
       (finally (release! a))))
   (let [b (fresh!)]
@@ -267,6 +268,39 @@
         ;; twice is not an error worth failing the test over.
         (doseq [s stores] (try (release! s) (catch Exception _ nil)))))))
 
+(defn test-conditional-delete-keeps-a-newer-value
+  "Another writer replaces the key after konserve read it for a conditional
+   delete and before the database deletes: the newer value survives.
+
+   konserve's own check has passed by then, so only the condition in the
+   statement can refuse. The other write is made while that statement is built,
+   which is after the read."
+  [connect! release!]
+  (let [store (connect!)
+        other (connect!)
+        statement core/fenced-delete-statement]
+    (try
+      (doseq [sync? [true false]
+              :let [k [:contested-delete sync?]
+                    result (fn [r] (if sync? r (<!! r)))
+                    delete! (fn [rev]
+                              (try (result (k/dissoc store k {:sync? sync? :expected-revision rev}))
+                                   (catch Exception e e)))]]
+        (k/assoc store k {:v :read} {:sync? true})
+        (let [refusal (with-redefs [core/fenced-delete-statement
+                                    (fn [& args]
+                                      (k/assoc other k {:v :newer} {:sync? true})
+                                      (apply statement args))]
+                        (delete! (k/revision store k {:sync? true})))]
+          (is (= :konserve/revision-mismatch (:type (ex-data refusal)))))
+        (is (= {:v :newer} (k/get store k nil {:sync? true})))
+        (is (true? (delete! (k/revision store k {:sync? true}))))
+        (is (false? (k/exists? store k {:sync? true})))
+        (k/assoc store k {:v :again} {:sync? true :expected-revision k/absent})
+        (is (= {:v :again} (k/get store k nil {:sync? true})) "the delete left nothing behind"))
+      (finally
+        (doseq [s [store other]] (release! s))))))
+
 (defn- bytes-of [& xs] (byte-array (map unchecked-byte xs)))
 
 (defn test-duplicate-insert-is-classified
@@ -322,7 +356,14 @@
     (let [truncated (jdbc/execute-one!
                      conn (core/fenced-update-statement db-type tbl id (bytes-of 9) (bytes-of 9) (bytes-of 9) prefix))
           honest (jdbc/execute-one!
-                  conn (core/fenced-update-statement db-type tbl id (bytes-of 1) (bytes-of 8) (bytes-of 3) stored))]
+                  conn (core/fenced-update-statement db-type tbl id (bytes-of 1) (bytes-of 8) (bytes-of 3) stored))
+          _ (jdbc/execute-one! conn (core/fenced-update-statement db-type tbl id (bytes-of 1) stored (bytes-of 3) (bytes-of 8)))
+          truncated-delete (jdbc/execute-one! conn (core/fenced-delete-statement db-type tbl id prefix))
+          honest-delete (jdbc/execute-one! conn (core/fenced-delete-statement db-type tbl id stored))]
+      (is (zero? (:next.jdbc/update-count truncated-delete 0))
+          (str db-type " deleted a row by a truncated prefix of its metadata"))
+      (is (= 1 (:next.jdbc/update-count honest-delete 0))
+          (str db-type " refused a delete against the metadata actually stored"))
       (is (zero? (:next.jdbc/update-count truncated 0))
           (str db-type " matched a truncated prefix of the stored metadata"))
       (is (= 1 (:next.jdbc/update-count honest 0))
@@ -568,25 +609,21 @@
       (is (nil? (k/get store :x nil {:sync? true}))))))
 
 (defn test-gc-sweep-pages
-  "konserve.gc/sweep! through key pages and batch deletion: it never lists the
-   whole store, and deletes exactly the keys outside the whitelist."
+  "konserve.gc/sweep! through key pages: it never lists the whole store, and
+   deletes exactly the keys outside the whitelist."
   [store]
   (let [live (set (map #(keyword (str "live-" %)) (range 5)))
         garbage (set (map #(keyword (str "garbage-" %)) (range 12)))
         page-calls (atom 0)
-        batch-calls (atom 0)
-        key-page k/key-page
-        batch-dissoc k/batch-dissoc]
+        key-page k/key-page]
     (doseq [sync? [true false]]
       (testing (str "sync? " sync?)
         (reset! page-calls 0)
-        (reset! batch-calls 0)
         (k/multi-assoc store (into {} (map (fn [k] [k {:k k}])) (concat live garbage)) {:sync? true})
         (let [cutoff (java.util.Date. (+ (System/currentTimeMillis) 60000))
               deleted (with-redefs [k/keys (fn [& _] (throw (ex-info "full listing during a paged sweep" {})))
                                     k/multi-dissoc (fn [& _] (throw (ex-info "atomic multi-dissoc during a sweep" {})))
-                                    k/key-page (fn [& args] (swap! page-calls inc) (apply key-page args))
-                                    k/batch-dissoc (fn [& args] (swap! batch-calls inc) (apply batch-dissoc args))]
+                                    k/key-page (fn [& args] (swap! page-calls inc) (apply key-page args))]
                         (if sync?
                           (gc/sweep! store live cutoff 4 {:sync? true :page-size 3})
                           (<!! (gc/sweep! store live cutoff 4 {:sync? false :page-size 3}))))]
@@ -594,9 +631,6 @@
           (is (= live (set (map :key (k/keys store {:sync? true})))) "the reachable keys survive")
           ;; 17 keys in pages of 3: six pages, the last one short
           (is (= 6 @page-calls))
-          (is (pos? @batch-calls))
-          (is (satisfies? sl/PBatchDeleteBackingStore (:backing store))
-              "the batches went through the backing's own batch delete")
           (k/multi-dissoc store (vec live) {:sync? true}))))))
 
 (defn test-batch-delete-reports-survivors

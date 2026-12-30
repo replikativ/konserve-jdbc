@@ -255,6 +255,17 @@ If no row matches, nothing was written and the caller is told. Create-if-absent
 is a plain `INSERT` refused by the primary key. There is no version column and
 no schema change — an existing table works as it is.
 
+`k/dissoc` takes `:expected-revision` too, and deletes the key only while it
+still holds what was read:
+
+``` sql
+DELETE FROM konserve WHERE id = ? AND meta = ?
+```
+
+`konserve.gc/sweep!` uses this, so a key that is written again after the sweep
+listed it is kept. Each such delete is its own `SELECT` and `DELETE`; the batch
+deletion serves `k/batch-dissoc` and entries without a revision.
+
 **How far the fence reaches** depends on the database, not on this library, and
 konserve exposes that as the store's conditional-write domain:
 
