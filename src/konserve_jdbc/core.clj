@@ -6,6 +6,7 @@
             [konserve.impl.storage-layout :refer [PBackingStore PBackingBlob PBackingLock
                                                   PMultiWriteBackingStore PMultiReadBackingStore
                                                   PBatchDeleteBackingStore PKeyPageBackingStore
+                                                  PConditionalDeleteBackingStore
                                                   PReadMissSafe store-key-not-found-ex]]
             [konserve.utils :refer [async+sync *default-sync-translation*]]
             [konserve.store :as store]
@@ -497,6 +498,17 @@
           "WHERE id = ? AND meta = ?")
      header meta value id expected-meta]))
 
+(defn fenced-delete-statement
+  "Delete the row for `id`, but only while its `meta` column still holds
+   `expected-meta`: the comparison of `fenced-update-statement`, on a delete."
+  [db-type table id expected-meta]
+  (case db-type
+    ("mssql" "sqlserver")
+    [(str "DELETE FROM dbo." table " WHERE id = ? AND meta = ? AND DATALENGTH(meta) = ?")
+     id expected-meta (count expected-meta)]
+    [(str "DELETE FROM " table " WHERE id = ? AND meta = ?")
+     id expected-meta]))
+
 (defn fenced-insert-statement
   "Insert the row for `id`, relying on the PRIMARY KEY to refuse it if the row
    already exists — which is create-if-absent, evaluated by the database.
@@ -759,7 +771,8 @@
     (into {} (for [[k v] res] [k (if (= k :id) v (extract-bytes v db-type))]))))
 
 (defn read-operation [env db-type connection table id]
-  (if (= :read-meta (:operation env))
+  ;; `:write-binary` reads the old metadata only, and so does a conditional delete.
+  (if (contains? #{:read-meta :write-binary} (:operation env))
     (read-meta db-type connection table id)
     (read-all db-type connection table id)))
 
@@ -871,6 +884,8 @@
                  ;; `read-operation` has already turned an H2 Blob into bytes.
                  (when (fenced-read? env)
                    (when-let [m (:meta @cache)]
+                     ;; For a conditional delete, which runs after `-close`.
+                     (some-> (:fence-cell env) (reset! m))
                      (swap! (:read-cache table) assoc key m)))
                  (-> @cache :header))))
   (-read-meta [_ _meta-size env]
@@ -1075,6 +1090,22 @@
                                  (jdbc/plan connection (key-page-query (:dbtype db-spec) table (or cursor "") limit)))]
                    {:keys ids
                     :cursor (when (= limit (count ids)) (peek ids))}))))
+
+  ;; The database compares and deletes in one statement. No row matched means the
+  ;; row changed or is gone; the count does not tell which, so `:actual` is left out.
+  PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [_ store-key env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [res (jdbc/execute-one! connection
+                                              (fenced-delete-statement (:dbtype db-spec) table store-key
+                                                                       @(:fence-cell env)))]
+                   (when-not (pos? (::jdbc/update-count res 0))
+                     (throw (ex-info (str "Conditional delete rejected: the stored metadata is "
+                                          "not the one this delete was derived from.")
+                                     {:type :konserve/revision-mismatch
+                                      :key store-key
+                                      :expected (:expected-revision env)})))))))
 
   ;; Non-atomic batch deletion for konserve.gc/sweep!. Without it konserve would
   ;; serve a batch from `-multi-delete-blobs` in chunks of 100 keys, each its own

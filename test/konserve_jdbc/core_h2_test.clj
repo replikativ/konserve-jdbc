@@ -15,6 +15,7 @@
                                         test-concurrent-create-if-absent
                                         test-duplicate-insert-is-classified
                                         test-comparison-is-byte-exact
+                                        test-conditional-delete-keeps-a-newer-value
                                         test-enumeration-does-not-break-fenced-writes
                                         test-multi-read-cannot-poison-a-fenced-write
                                         test-only-a-fenced-write-deposits
@@ -157,6 +158,14 @@
       (test-concurrent-create-if-absent #(store/connect-store spec {:sync? true})
                                         #(release % {:sync? true})
                                         4))
+    (store/delete-store spec {:sync? true})))
+
+(deftest jdbc-conditional-delete-race-test
+  (let [spec (assoc db-spec :table "contested_delete_test")
+        _ (store/delete-store spec {:sync? true})]
+    (testing "A conditional delete keeps a value written since it was read on H2"
+      (test-conditional-delete-keeps-a-newer-value #(store/connect-store spec {:sync? true})
+                                                   #(release % {:sync? true})))
     (store/delete-store spec {:sync? true})))
 
 (deftest jdbc-enumeration-vs-fenced-write-test
