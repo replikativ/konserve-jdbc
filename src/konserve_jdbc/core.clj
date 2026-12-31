@@ -1094,6 +1094,7 @@
   ;; The database compares and deletes in one statement. No row matched means the
   ;; row changed or is gone; the count does not tell which, so `:actual` is left out.
   PConditionalDeleteBackingStore
+  (-conditional-delete? [_] true)
   (-delete-blob-if-unchanged [_ store-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-

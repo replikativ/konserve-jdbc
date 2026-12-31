@@ -30,7 +30,7 @@ All notable, user-visible changes to konserve-jdbc are documented here.
   `DELETE ... WHERE id = ? AND meta = ?`, so the database compares and deletes in
   the same statement. `konserve.gc/sweep!` uses it: a key rewritten after it was
   listed is kept, and each key with a revision is deleted on its own (a `SELECT`
-  and a `DELETE`) instead of in a batch. Requires konserve `0.9.429`.
+  and a `DELETE`) instead of in a batch. Requires konserve `0.9.430`.
 - **Bounded GC sweeps: key pages and batch deletion.** The backing implements
   konserve's `PKeyPageBackingStore` and `PBatchDeleteBackingStore`, so
   `konserve.gc/sweep!` reads key metadata one page at a time (`:page-size`,
